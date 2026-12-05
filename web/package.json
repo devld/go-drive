@@ -27,16 +27,16 @@
     "@types/node": "^24",
     "@vitejs/plugin-vue": "^6.0.7",
     "@vue/eslint-config-typescript": "^14.9.0",
-    "eslint": "^10.12.0",
+    "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-vue": "^10.11.1",
     "globals": "^17.13.0",
     "rollup-plugin-visualizer": "^5.12.0",
     "sass": "^1.79.4",
     "typescript": "^5.6.2",
-    "vite": "^8.3.5",
+    "vite": "^8.4.1",
     "vite-plugin-html": "^3.2.2",
-    "vue-tsc": "^2.1.6"
+    "vue-tsc": "^3.4.0"
   },
   "repository": {
     "type": "git",
