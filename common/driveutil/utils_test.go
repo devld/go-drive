@@ -1,6 +1,7 @@
 package driveutil
 
 import (
+	"mime"
 	"net/http"
 	"strings"
 	"testing"
@@ -21,6 +22,19 @@ func TestExtensionByMimeTypePrefersInlineFileExts(t *testing.T) {
 	}
 	if got := ExtensionByMimeType("application/x-unknown-type"); got != "" {
 		t.Fatalf("unknown mime = %q, want empty", got)
+	}
+}
+
+func TestSetContentDispositionPreservesDownloadName(t *testing.T) {
+	const name = "视频 + Photos.zip"
+	h := http.Header{}
+	SetContentDisposition(h, name)
+	_, params, err := mime.ParseMediaType(h.Get("Content-Disposition"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := params["filename"]; got != name {
+		t.Fatalf("download name = %q, want %q", got, name)
 	}
 }
 
