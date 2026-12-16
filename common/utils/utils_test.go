@@ -140,6 +140,23 @@ func TestIsPathParent(t *testing.T) {
 	}
 }
 
+func TestPathsOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"/disk/a/", "disk/a", true},
+		{"disk/a", "disk/a/b/c", true},
+		{"", "disk/a", true},
+		{"disk/a", "disk/ab", false},
+		{"disk/a", "disk/b", false},
+	} {
+		if PathsOverlap(tc.a, tc.b) != tc.want || PathsOverlap(tc.b, tc.a) != tc.want {
+			t.Errorf("expected overlap of %q and %q in both directions to be %v", tc.a, tc.b, tc.want)
+		}
+	}
+}
+
 func TestTimeTick(t *testing.T) {
 	n := 0
 	stop := TimeTick(func() {

@@ -86,8 +86,16 @@ func PathBase(path string) string {
 }
 
 func IsPathParent(path, parent string) bool {
-	path = CleanPath(path)
-	parent = CleanPath(parent)
+	return isCleanPathParent(CleanPath(path), CleanPath(parent))
+}
+
+// PathsOverlap reports whether the paths are equal or one contains the other.
+func PathsOverlap(a, b string) bool {
+	a, b = CleanPath(a), CleanPath(b)
+	return a == b || isCleanPathParent(a, b) || isCleanPathParent(b, a)
+}
+
+func isCleanPathParent(path, parent string) bool {
 	if IsRootPath(parent) {
 		return !IsRootPath(path)
 	}

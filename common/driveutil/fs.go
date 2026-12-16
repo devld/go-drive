@@ -175,7 +175,7 @@ func (w *BoundDriveFS) Rename(ctx context.Context, oldName, newName string) erro
 // particular, the WebDAV handler must not remove the destination beforehand.
 func (w *BoundDriveFS) Move(ctx context.Context, fromPath, toPath string, override bool) error {
 	fromPath, toPath = utils.CleanPath(fromPath), utils.CleanPath(toPath)
-	if fromPath == toPath || utils.IsPathParent(toPath, fromPath) {
+	if utils.PathsOverlap(fromPath, toPath) {
 		return os.ErrPermission
 	}
 	from, e := w.drive.Get(ctx, utils.CleanPath(fromPath))
@@ -194,7 +194,7 @@ func (w *BoundDriveFS) Move(ctx context.Context, fromPath, toPath string, overri
 // A Depth: 0 directory copy reads only the source directory itself.
 func (w *BoundDriveFS) Copy(ctx context.Context, fromPath, toPath string, override, recursive bool) error {
 	fromPath, toPath = utils.CleanPath(fromPath), utils.CleanPath(toPath)
-	if fromPath == toPath || utils.IsPathParent(toPath, fromPath) {
+	if utils.PathsOverlap(fromPath, toPath) {
 		return os.ErrPermission
 	}
 	from, e := w.drive.Get(ctx, fromPath)
@@ -209,9 +209,15 @@ func (w *BoundDriveFS) Copy(ctx context.Context, fromPath, toPath string, overri
 		_, e = w.drive.Copy(task.NewContextWrapper(ctx), from, plan.Path, plan.Override)
 		return mapError(e)
 	}
-	if _, e := w.drive.Get(ctx, plan.Path); e == nil {
+	if target, e := w.drive.Get(ctx, plan.Path); e == nil {
 		if !override {
 			return os.ErrExist
+		}
+		// Shallow copies skip the dispatcher's overlap check. Mounts can hide
+		// the relationship between the source and the directory being removed.
+		src, dst := UnwrapIEntry(from), UnwrapIEntry(target)
+		if src.Drive() == dst.Drive() && utils.PathsOverlap(src.Path(), dst.Path()) {
+			return os.ErrPermission
 		}
 		if e := w.drive.Delete(task.NewContextWrapper(ctx), plan.Path); e != nil {
 			return mapError(e)
