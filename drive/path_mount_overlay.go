@@ -149,6 +149,21 @@ func (d *PathMountOverlayDrive) resolveMountTreePath(path string, depth int) (st
 	return path, nil, false, nil
 }
 
+// Unlike resolveMountTreePath, follow the destination mount itself when
+// writing data through it. The mount record stays in the caller's namespace.
+func (d *PathMountOverlayDrive) resolveStoragePath(path string) (string, error) {
+	for depth := 0; ; depth++ {
+		if e := checkMountDepth(depth); e != nil {
+			return "", e
+		}
+		_, target := d.matchedMount(path)
+		if target == "" {
+			return path, nil
+		}
+		path = target
+	}
+}
+
 func isPathMountVirtualEntry(entry types.IEntry) bool {
 	_, ok := driveutil.IEntryAs[*pathMountVirtualEntry](entry)
 	return ok
@@ -441,37 +456,31 @@ func (d *PathMountOverlayDrive) Copy(ctx types.TaskCtx, from types.IEntry, to st
 		}
 		return d.Get(ctx, to)
 	}
-	if len(mounts) == 0 {
-		return d.copyWithoutMountChildren(ctx, from, to, override, 0)
+	target, e := d.resolveStoragePath(to)
+	if e != nil {
+		return nil, e
+	}
+	if !from.Type().IsDir() || (len(mounts) == 0 && !d.hasDescendantMounts(target)) {
+		entry, e := d.lower.Copy(ctx, from, target, override)
+		if e != nil {
+			return nil, e
+		}
+		return d.wrapEntry(entry, to, ""), nil
 	}
 
-	e = driveutil.CopyAll(ctx, from, d, to,
-		func(entry types.IEntry, _ types.IDrive, target string, taskCtx types.TaskCtx) error {
-			_, copyErr := d.copyWithoutMountChildren(task.NewTaskCtxWrapper(taskCtx, true, false), entry, target, override, 0)
-			return copyErr
-		}, nil)
+	// A native copy cannot see mounted children on either side.
+	if utils.IsRootPath(utils.PathParent(target)) || utils.PathsOverlap(source, target) {
+		return nil, err.NewNotAllowedError()
+	}
+	fileCtx := task.NewTaskCtxWrapper(ctx, true, false)
+	e = driveutil.CopyTree(ctx, from, d, target, override, func(file types.IEntry, path string) error {
+		_, e := d.lower.Copy(fileCtx, file, path, override)
+		return e
+	})
 	if e != nil {
 		return nil, e
 	}
 	return d.Get(ctx, to)
-}
-
-func (d *PathMountOverlayDrive) copyWithoutMountChildren(ctx types.TaskCtx, from types.IEntry, to string, override bool, depth int) (types.IEntry, error) {
-	if e := checkMountDepth(depth); e != nil {
-		return nil, e
-	}
-	if _, target := d.matchedMount(to); target != "" {
-		entry, e := d.copyWithoutMountChildren(ctx, from, target, override, depth+1)
-		if e != nil {
-			return nil, e
-		}
-		return d.wrapEntry(entry, path2.Join(utils.PathParent(to), utils.PathBase(entry.Path())), ""), nil
-	}
-	entry, e := d.lower.Copy(ctx, from, to, override)
-	if e != nil {
-		return nil, e
-	}
-	return d.wrapEntry(entry, entry.Path(), ""), nil
 }
 
 func (d *PathMountOverlayDrive) Move(ctx types.TaskCtx, from types.IEntry, to string, override bool) (types.IEntry, error) {
@@ -511,7 +520,7 @@ func (d *PathMountOverlayDrive) Move(ctx types.TaskCtx, from types.IEntry, to st
 				return nil, e
 			}
 		} else {
-			if _, moveErr := d.moveWithoutMountChildren(ctx, from, destinationMountPath, override, 0); moveErr != nil {
+			if _, moveErr := d.moveTo(ctx, from, destinationMountPath, override); moveErr != nil {
 				return nil, moveErr
 			}
 		}
@@ -520,25 +529,19 @@ func (d *PathMountOverlayDrive) Move(ctx types.TaskCtx, from types.IEntry, to st
 		}
 		return d.Get(ctx, to)
 	}
-	return d.moveWithoutMountChildren(ctx, from, to, override, 0)
+	return d.moveTo(ctx, from, to, override)
 }
 
-func (d *PathMountOverlayDrive) moveWithoutMountChildren(ctx types.TaskCtx, from types.IEntry, to string, override bool, depth int) (types.IEntry, error) {
-	if e := checkMountDepth(depth); e != nil {
-		return nil, e
-	}
-	if _, target := d.matchedMount(to); target != "" {
-		entry, e := d.moveWithoutMountChildren(ctx, from, target, override, depth+1)
-		if e != nil {
-			return nil, e
-		}
-		return d.wrapEntry(entry, path2.Join(utils.PathParent(to), utils.PathBase(entry.Path())), ""), nil
-	}
-	entry, e := d.lower.Move(ctx, from, to, override)
+func (d *PathMountOverlayDrive) moveTo(ctx types.TaskCtx, from types.IEntry, to string, override bool) (types.IEntry, error) {
+	target, e := d.resolveStoragePath(to)
 	if e != nil {
 		return nil, e
 	}
-	return d.wrapEntry(entry, entry.Path(), ""), nil
+	entry, e := d.lower.Move(ctx, from, target, override)
+	if e != nil {
+		return nil, e
+	}
+	return d.wrapEntry(entry, to, ""), nil
 }
 
 func (d *PathMountOverlayDrive) wrapEntry(entry types.IEntry, path, mountAt string) types.IEntry {
@@ -605,8 +608,4 @@ func (e *pathMountVirtualEntry) GetReader(context.Context, types.ReaderRange) (i
 }
 func (e *pathMountVirtualEntry) GetURL(context.Context) (*types.ContentURL, error) {
 	return nil, err.NewNotAllowedError()
-}
-
-func (d *PathMountOverlayDrive) PrepareWrite(ctx context.Context, path string, mode types.WriteMode) (*types.WritePlan, error) {
-	return driveutil.InspectWrite(ctx, d, path, mode)
 }

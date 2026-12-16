@@ -147,21 +147,27 @@ func requireRemoteContents(t *testing.T, d *Drive, path, want string) {
 	}
 }
 
+func overwriteMove(t *testing.T, d *Drive, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = files.Dispose() })
+	handler := webdav.Handler{FileSystem: moveTestDAVFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS()}
+	req := httptest.NewRequest("MOVE", "http://example.com/source.txt", nil)
+	req.Header.Set("Destination", "http://example.com/"+target)
+	req.Header.Set("Overwrite", "T")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	return w
+}
+
 func TestWebDAVOverwriteMove(t *testing.T) {
 	for _, extensions := range []bool{true, false} {
 		t.Run(fmt.Sprintf("posix-extension=%v", extensions), func(t *testing.T) {
 			d, commands := newMoveTestDrive(t, extensions, false)
-			files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
-			if e != nil {
-				t.Fatal(e)
-			}
-			t.Cleanup(func() { _ = files.Dispose() })
-			handler := webdav.Handler{FileSystem: moveTestDAVFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS()}
-			req := httptest.NewRequest("MOVE", "http://example.com/source.txt", nil)
-			req.Header.Set("Destination", "http://example.com/target.txt")
-			req.Header.Set("Overwrite", "T")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
+			w := overwriteMove(t, d, "target.txt")
 			if !extensions {
 				if w.Code != http.StatusForbidden {
 					t.Fatalf("MOVE status=%d body=%q", w.Code, w.Body.String())
@@ -198,9 +204,7 @@ func TestMoveConflictPreservesFiles(t *testing.T) {
 			}
 			requireRemoteContents(t, d, "/source.txt", "new-content")
 			requireRemoteContents(t, d, "/target.txt", "old-content")
-			if commands.removes.Load() != 0 || commands.renames.Load() != 0 || commands.posixRenames.Load() != 0 {
-				t.Fatal("conflict issued a mutation")
-			}
+			requireNoMoveMutations(t, commands)
 		})
 	}
 }
@@ -250,9 +254,7 @@ func TestMoveToSamePathPreservesSource(t *testing.T) {
 		t.Fatal("self move succeeded")
 	}
 	requireRemoteContents(t, d, "/source.txt", "new-content")
-	if commands.removes.Load() != 0 || commands.renames.Load() != 0 {
-		t.Fatal("self move mutated source")
-	}
+	requireNoMoveMutations(t, commands)
 }
 
 // A real protocol server with a case-insensitive namespace, independent of the
@@ -300,17 +302,7 @@ func TestWebDAVCaseOnlyOverwriteWithoutExtensionPreservesSource(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
-			files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
-			if e != nil {
-				t.Fatal(e)
-			}
-			t.Cleanup(func() { _ = files.Dispose() })
-			handler := webdav.Handler{FileSystem: moveTestDAVFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS()}
-			req := httptest.NewRequest("MOVE", "http://example.com/source.txt", nil)
-			req.Header.Set("Destination", "http://example.com/SOURCE.txt")
-			req.Header.Set("Overwrite", "T")
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
+			w := overwriteMove(t, d, "SOURCE.txt")
 			if w.Code != http.StatusForbidden {
 				t.Fatalf("case-only move status=%d body=%q", w.Code, w.Body.String())
 			}
@@ -395,17 +387,7 @@ func TestWebDAVCaseOnlyMoveOnWindows(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	d := &Drive{client: client, rootPath: "/" + filepath.ToSlash(root), cache: driveutil.DummyCache()}
-	files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { _ = files.Dispose() })
-	handler := webdav.Handler{FileSystem: moveTestDAVFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS()}
-	req := httptest.NewRequest("MOVE", "http://example.com/source.txt", nil)
-	req.Header.Set("Destination", "http://example.com/SOURCE.txt")
-	req.Header.Set("Overwrite", "T")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
+	w := overwriteMove(t, d, "SOURCE.txt")
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("native case-only move status=%d", w.Code)
 	}

@@ -386,9 +386,6 @@ type EntryTreeNode struct {
 	Excluded bool
 }
 
-type DoCopy = func(from types.IEntry, driveTo types.IDrive, to string, ctx types.TaskCtx) error
-type CopyCallback = func(entry types.IEntry, allProcessed bool, ctx types.TaskCtx) error
-
 var ErrSkipDir = errors.New("skip")
 
 func buildEntriesTree(ctx types.TaskCtx, entry types.IEntry, filter func(types.IEntry) (bool, error), bytesProgress bool) (*EntryTreeNode, error) {
@@ -517,90 +514,76 @@ func VisitEntriesTree(root EntryTreeNode, visit func(e types.IEntry) error) erro
 	return nil
 }
 
-func copyAll(ctx types.TaskCtx, entry EntryTreeNode, driveTo types.IDrive, to string,
-	newParent bool, doCopy DoCopy, after CopyCallback) (bool, error) {
-	if e := ctx.Err(); e != nil {
-		return false, e
-	}
-	var dstType types.EntryType
-	dstExists := false
-	if newParent {
-		dstExists = false
-	} else {
-		dst, e := driveTo.Get(ctx, to)
-		if e != nil && !err.IsNotFoundError(e) {
-			return false, e
-		}
-		dstExists = e == nil
-		if dstExists {
-			dstType = dst.Type()
-		}
-	}
-
-	allProcessed := true
-	if entry.Entry.Type().IsDir() {
-		dirCreate := false
-		if dstExists {
-			if dstType.IsFile() {
-				return false, err.NewNotAllowedMessageError(
-					i18n.T("drive.copy_type_mismatch1", entry.Entry.Path(), to))
-			}
-		} else {
-			_, e := driveTo.MakeDir(ctx, to)
-			if e != nil {
-				return false, e
-			}
-			dirCreate = true
-		}
-		if entry.Children != nil {
-			for _, e := range entry.Children {
-				r, ee := copyAll(ctx, e, driveTo, utils.CleanPath(pathpkg.Join(to, utils.PathBase(e.Entry.Path()))),
-					dirCreate, doCopy, after)
-				if ee != nil {
-					return false, ee
-				}
-				if !r {
-					allProcessed = false
-				}
-			}
-		}
-	}
-
-	if entry.Entry.Type().IsFile() {
-		if dstExists {
-			if dstType.IsDir() {
-				return false, err.NewNotAllowedMessageError(
-					i18n.T("drive.copy_type_mismatch2", entry.Entry.Path(), to))
-			}
-		}
-
-		if e := doCopy(entry.Entry, driveTo, to, ctx); e != nil {
-			return false, e
-		}
-	}
-	if e := after(entry.Entry, allProcessed, ctx); e != nil {
-		return false, e
-	}
-	return allProcessed, nil
-}
-
-func CopyAll(ctx types.TaskCtx, entry types.IEntry, driveTo types.IDrive, to string,
-	doCopy DoCopy, after CopyCallback) error {
-	tree, e := BuildEntriesTree(ctx, entry, true)
+// CopyTree finishes listing the source before replacing the destination.
+// Recheck conflicts here because the destination can appear during listing.
+func CopyTree(ctx types.TaskCtx, from types.IEntry, dst types.IDrive, to string, override bool,
+	copyFile func(types.IEntry, string) error) error {
+	tree, e := BuildEntriesTree(ctx, from, true)
 	if e != nil {
 		return e
 	}
-	return CopyTree(ctx, tree, driveTo, to, doCopy, after)
+	if override {
+		if e := replaceCopyTarget(ctx, tree, dst, to); e != nil {
+			return e
+		}
+	} else if _, e := RequireFileNotExists(ctx, dst, to); e != nil {
+		return e
+	}
+	return copyTreeEntries(ctx, tree, dst, to, copyFile)
 }
 
-// CopyTree copies a previously enumerated tree without listing the source again.
-func CopyTree(ctx types.TaskCtx, tree EntryTreeNode, driveTo types.IDrive, to string,
-	doCopy DoCopy, after CopyCallback) error {
-	if after == nil {
-		after = func(entry types.IEntry, fullProcessed bool, ctx types.TaskCtx) error { return nil }
+func replaceCopyTarget(ctx types.TaskCtx, tree EntryTreeNode, dst types.IDrive, to string) error {
+	target, e := dst.Get(ctx, to)
+	if err.IsNotFoundError(e) {
+		return nil
 	}
-	_, e := copyAll(ctx, tree, driveTo, to, false, doCopy, after)
-	return e
+	if e != nil {
+		return e
+	}
+	if tree.Entry.Type().IsFile() {
+		if target.Type().IsDir() {
+			return err.NewNotAllowedMessageError(i18n.T("drive.copy_type_mismatch2", tree.Entry.Path(), to))
+		}
+		return nil // The file copy handles overwrite.
+	}
+	// A mounted child may refer to the destination or a path below it.
+	if e := VisitEntriesTree(tree, func(entry types.IEntry) error {
+		if entriesOverlap(entry, target) {
+			return err.NewNotAllowedError()
+		}
+		return nil
+	}); e != nil {
+		return e
+	}
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	return dst.Delete(ctx, to)
+}
+
+func entriesOverlap(a, b types.IEntry) bool {
+	a, b = UnwrapIEntry(a), UnwrapIEntry(b)
+	return a.Drive() == b.Drive() && utils.PathsOverlap(a.Path(), b.Path())
+}
+
+func copyTreeEntries(ctx types.TaskCtx, tree EntryTreeNode, dst types.IDrive, to string,
+	copyFile func(types.IEntry, string) error) error {
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	if tree.Entry.Type().IsFile() {
+		return copyFile(tree.Entry, to)
+	}
+	if _, e := dst.MakeDir(ctx, to); e != nil {
+		return e
+	}
+	for _, child := range tree.Children {
+		path := utils.CleanPath(pathpkg.Join(to, utils.PathBase(child.Entry.Path())))
+		if e := copyTreeEntries(ctx, child, dst, path, copyFile); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func CopyEntry(ctx types.TaskCtx, from types.IEntry, driveTo types.IDrive, to string,
