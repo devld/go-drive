@@ -55,65 +55,42 @@ func (p *PermissionWrapperDrive) Save(ctx types.TaskCtx, path string, size int64
 	if _, e := p.PrepareWrite(ctx, path, driveutil.WriteModeForOverride(override)); e != nil {
 		return nil, e
 	}
-	permission := p.pm.ResolvePath(path)
-
-	entry, e := p.drive.Save(ctx, path, size, override, reader)
-	if e != nil {
-		return nil, e
-	}
-	return &permissionWrapperEntry{p: p, IEntry: entry, permission: permission}, nil
+	return p.wrapWritable(p.drive.Save(ctx, path, size, override, reader))
 }
 
 func (p *PermissionWrapperDrive) MakeDir(ctx context.Context, path string) (types.IEntry, error) {
 	if _, e := p.PrepareWrite(ctx, path, types.WriteOverwrite); e != nil {
 		return nil, e
 	}
-	permission := p.pm.ResolvePath(path)
-
-	entry, e := p.drive.MakeDir(ctx, path)
-	if e != nil {
-		return nil, e
-	}
-	return &permissionWrapperEntry{p: p, IEntry: entry, permission: permission}, nil
+	return p.wrapWritable(p.drive.MakeDir(ctx, path))
 }
 
 func (p *PermissionWrapperDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string, override bool) (types.IEntry, error) {
-	if _, e := p.PrepareWrite(ctx, to, driveutil.WriteModeForOverride(override)); e != nil {
+	if e := p.requireTransferTarget(ctx, to, override); e != nil {
 		return nil, e
 	}
-	toPermission, e := p.requirePathAndParentWritable(to)
-	if e != nil {
+	if e := p.requireSubtreePermission(from.Path(), types.PermissionRead); e != nil {
 		return nil, e
 	}
-	if e := p.requireDescendantPermission(from.Path(), types.PermissionRead); e != nil {
-		return nil, e
-	}
-	entry, e := p.drive.Copy(ctx, from, to, override)
-	if e != nil {
-		return nil, e
-	}
-	return &permissionWrapperEntry{p: p, IEntry: entry, permission: toPermission}, nil
+	return p.wrapWritable(p.drive.Copy(ctx, from, to, override))
 }
 
 func (p *PermissionWrapperDrive) Move(ctx types.TaskCtx, from types.IEntry, to string, override bool) (types.IEntry, error) {
-	if _, e := p.PrepareWrite(ctx, to, driveutil.WriteModeForOverride(override)); e != nil {
+	if e := p.requireTransferTarget(ctx, to, override); e != nil {
 		return nil, e
 	}
-	toPermission, e := p.requirePathAndParentWritable(to)
+	if e := p.requireRemoval(from.Path()); e != nil {
+		return nil, e
+	}
+	return p.wrapWritable(p.drive.Move(ctx, from, to, override))
+}
+
+// All write operations require both permissions on the final path.
+func (p *PermissionWrapperDrive) wrapWritable(entry types.IEntry, e error) (types.IEntry, error) {
 	if e != nil {
 		return nil, e
 	}
-	if _, e := p.requirePathAndParentWritable(from.Path()); e != nil {
-		return nil, e
-	}
-	if e := p.requireDescendantPermission(from.Path(), types.PermissionReadWrite); e != nil {
-		return nil, e
-	}
-	entry, e := p.drive.Move(ctx, from, to, override)
-	if e != nil {
-		return nil, e
-	}
-	return &permissionWrapperEntry{p: p, IEntry: entry, permission: toPermission}, nil
+	return &permissionWrapperEntry{p: p, IEntry: entry, permission: types.PermissionReadWrite}, nil
 }
 
 func (p *PermissionWrapperDrive) List(ctx context.Context, path string) ([]types.IEntry, error) {
@@ -144,10 +121,7 @@ func (p *PermissionWrapperDrive) List(ctx context.Context, path string) ([]types
 }
 
 func (p *PermissionWrapperDrive) Delete(ctx types.TaskCtx, path string) error {
-	if _, e := p.requirePathAndParentWritable(path); e != nil {
-		return e
-	}
-	if e := p.requireDescendantPermission(path, types.PermissionReadWrite); e != nil {
+	if e := p.requireRemoval(path); e != nil {
 		return e
 	}
 	return p.drive.Delete(ctx, path)
@@ -162,14 +136,53 @@ func (p *PermissionWrapperDrive) Upload(ctx context.Context, path string, size i
 	return p.drive.Upload(ctx, path, size, override, config)
 }
 
-func (p *PermissionWrapperDrive) requirePathAndParentWritable(path string) (types.Permission, error) {
-	if !utils.IsRootPath(path) {
-		perm, e := p.requirePermission(utils.PathParent(path), types.PermissionReadWrite)
-		if e != nil {
-			return perm, e
+// PrepareWrite authorizes the final virtual destination and every parent that
+// execution would create. Storage routing and collision selection stay below it.
+func (p *PermissionWrapperDrive) PrepareWrite(ctx context.Context, path string, mode types.WriteMode) (*types.WritePlan, error) {
+	// Keep denied requests from probing raw storage existence through conflicts.
+	if _, e := p.requirePermission(path, types.PermissionReadWrite); e != nil {
+		return nil, e
+	}
+	plan, e := driveutil.PrepareWrite(ctx, p.drive, path, mode)
+	if e != nil {
+		return nil, e
+	}
+	if plan.Path != path {
+		if _, e := p.requirePermission(plan.Path, types.PermissionReadWrite); e != nil {
+			return nil, e
 		}
 	}
-	return p.requirePermission(path, types.PermissionReadWrite)
+	if e := p.requireDescendants(plan.Path, types.PermissionReadWrite); e != nil {
+		return nil, e
+	}
+	for _, parent := range plan.Parents {
+		if _, e := p.requirePermission(parent, types.PermissionReadWrite); e != nil {
+			return nil, e
+		}
+	}
+	return plan, nil
+}
+
+func (p *PermissionWrapperDrive) requireTransferTarget(ctx context.Context, path string, override bool) error {
+	if _, e := p.PrepareWrite(ctx, path, driveutil.WriteModeForOverride(override)); e != nil {
+		return e
+	}
+	return p.requireWritableParent(path)
+}
+
+func (p *PermissionWrapperDrive) requireRemoval(path string) error {
+	if e := p.requireWritableParent(path); e != nil {
+		return e
+	}
+	return p.requireSubtreePermission(path, types.PermissionReadWrite)
+}
+
+func (p *PermissionWrapperDrive) requireWritableParent(path string) error {
+	if utils.IsRootPath(path) {
+		return nil
+	}
+	_, e := p.requirePermission(utils.PathParent(path), types.PermissionReadWrite)
+	return e
 }
 
 func (p *PermissionWrapperDrive) requirePermission(path string, require types.Permission) (types.Permission, error) {
@@ -180,11 +193,15 @@ func (p *PermissionWrapperDrive) requirePermission(path string, require types.Pe
 	return resolved, nil
 }
 
-func (p *PermissionWrapperDrive) requireDescendantPermission(path string, require types.Permission) error {
-	pp := p.pm.ResolvePath(path)
-	dp, defined := p.pm.ResolveDescendant(path)
-	ok := pp&require == require && (!defined || dp&require == require)
-	if !ok {
+func (p *PermissionWrapperDrive) requireSubtreePermission(path string, require types.Permission) error {
+	if _, e := p.requirePermission(path, require); e != nil {
+		return e
+	}
+	return p.requireDescendants(path, require)
+}
+
+func (p *PermissionWrapperDrive) requireDescendants(path string, require types.Permission) error {
+	if dp, defined := p.pm.ResolveDescendant(path); defined && dp&require != require {
 		return err.NewNotAllowedMessageError(i18n.T("api.permission_wrapper.no_subfolder_permission"))
 	}
 	return nil
@@ -211,29 +228,4 @@ func (p *permissionWrapperEntry) Drive() types.IDrive {
 
 func (p *permissionWrapperEntry) GetIEntry() types.IEntry {
 	return p.IEntry
-}
-
-// PrepareWrite authorizes the final virtual destination and every parent that
-// execution would create. Storage routing and collision selection stay below it.
-func (p *PermissionWrapperDrive) PrepareWrite(ctx context.Context, path string, mode types.WriteMode) (*types.WritePlan, error) {
-	// Keep denied requests from probing raw storage existence through conflicts.
-	if _, e := p.requirePermission(path, types.PermissionReadWrite); e != nil {
-		return nil, e
-	}
-	plan, e := driveutil.PrepareWrite(ctx, p.drive, path, mode)
-	if e != nil {
-		return nil, e
-	}
-	if _, e := p.requirePermission(plan.Path, types.PermissionReadWrite); e != nil {
-		return nil, e
-	}
-	if e := p.requireDescendantPermission(plan.Path, types.PermissionReadWrite); e != nil {
-		return nil, e
-	}
-	for _, parent := range plan.Parents {
-		if _, e := p.requirePermission(parent, types.PermissionReadWrite); e != nil {
-			return nil, e
-		}
-	}
-	return plan, nil
 }

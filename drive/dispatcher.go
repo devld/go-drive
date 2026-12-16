@@ -186,22 +186,26 @@ func (d *DispatcherDrive) MakeDir(ctx context.Context, path string) (types.IEntr
 	return d.mapDriveEntry(path, driveName, dir), nil
 }
 
-func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
-	override bool) (types.IEntry, error) {
-	driveName, driveTo, pathTo, e := d.resolve(to)
+func (d *DispatcherDrive) resolveTransfer(ctx context.Context, from types.IEntry, to string, override bool) (string, types.IDrive, string, error) {
+	name, drive, path, e := d.resolve(to)
 	if e != nil {
-		return nil, e
+		return "", nil, "", e
 	}
-	// Paths can be aliases through mounts; compare the underlying namespace too.
-	if source := driveutil.GetSelfEntry(driveTo, from); source != nil {
-		if utils.PathsOverlap(source.Path(), pathTo) {
-			return nil, err.NewNotAllowedError()
-		}
+	// Mounts can hide overlapping paths in the underlying namespace.
+	if source := driveutil.GetSelfEntry(drive, from); source != nil && utils.PathsOverlap(source.Path(), path) {
+		return "", nil, "", err.NewNotAllowedError()
 	}
 	if !override {
-		if _, e := driveutil.RequireFileNotExists(ctx, driveTo, pathTo); e != nil {
-			return nil, e
-		}
+		_, e = driveutil.RequireFileNotExists(ctx, drive, path)
+	}
+	return name, drive, path, e
+}
+
+func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
+	override bool) (types.IEntry, error) {
+	driveName, driveTo, pathTo, e := d.resolveTransfer(ctx, from, to, override)
+	if e != nil {
+		return nil, e
 	}
 	entry, e := driveTo.Copy(ctx, from, pathTo, override)
 	if e == nil {
@@ -210,43 +214,21 @@ func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
 	if !err.IsUnsupportedError(e) {
 		return nil, e
 	}
-	// Finish listing the source before replacing anything at the destination.
-	tree, e := driveutil.BuildEntriesTree(ctx, from, true)
-	if e != nil {
-		return nil, e
-	}
-	if override && from.Type().IsDir() {
-		if _, getErr := driveTo.Get(ctx, pathTo); getErr == nil {
-			if e := ctx.Err(); e != nil {
-				return nil, e
-			}
-			if e := driveTo.Delete(ctx, pathTo); e != nil {
-				return nil, e
-			}
-		} else if !err.IsNotFoundError(getErr) {
-			return nil, getErr
-		}
-	}
 	dispatcherLog.Debugf("copy fallback drive=%s target=%s", logging.Sanitize(driveName), logging.Sanitize(to))
-	e = driveutil.CopyTree(ctx, tree, d, to,
-		func(from types.IEntry, _ types.IDrive, to string, ctx types.TaskCtx) error {
-			_, driveTo, pathTo, e := d.resolve(to)
-			ctxWrapper := task.NewTaskCtxWrapper(ctx, true, false)
-			if e != nil {
+	fileCtx := task.NewTaskCtxWrapper(ctx, true, false)
+	e = driveutil.CopyTree(ctx, from, d, to, override, func(file types.IEntry, target string) error {
+		_, dest, path, e := d.resolve(target)
+		if e != nil {
+			return e
+		}
+		// The initial native copy already failed for a single file.
+		if from.Type().IsDir() {
+			if _, e := dest.Copy(fileCtx, file, path, override); !err.IsUnsupportedError(e) {
 				return e
 			}
-
-			_, e = driveTo.Copy(ctxWrapper, from, pathTo, override)
-			if e == nil {
-				return nil
-			}
-			if !err.IsUnsupportedError(e) {
-				return e
-			}
-			return driveutil.CopyEntry(ctxWrapper, from, driveTo, pathTo, override, d.tempDir)
-		},
-		nil,
-	)
+		}
+		return driveutil.CopyEntry(fileCtx, file, dest, path, override, d.tempDir)
+	})
 	if e != nil {
 		return nil, e
 	}
@@ -258,20 +240,9 @@ func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
 }
 
 func (d *DispatcherDrive) Move(ctx types.TaskCtx, from types.IEntry, to string, override bool) (types.IEntry, error) {
-	driveName, driveTo, pathTo, e := d.resolve(to)
+	driveName, driveTo, pathTo, e := d.resolveTransfer(ctx, from, to, override)
 	if e != nil {
 		return nil, e
-	}
-	// Paths can be aliases through mounts; compare the underlying namespace too.
-	if source := driveutil.GetSelfEntry(driveTo, from); source != nil {
-		if utils.PathsOverlap(source.Path(), pathTo) {
-			return nil, err.NewNotAllowedError()
-		}
-	}
-	if !override {
-		if _, e := driveutil.RequireFileNotExists(ctx, driveTo, pathTo); e != nil {
-			return nil, e
-		}
 	}
 	move, e := driveTo.Move(ctx, from, pathTo, override)
 	if e != nil {

@@ -51,13 +51,116 @@ func newTransferPermissionFixture(t *testing.T, deny types.Permission) (string, 
 		{Path: &sibling, Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
 	})
 	d := NewPermissionWrapperDrive(dispatcher, pm)
+	return root, d, newTransferHandler(t, d)
+}
+
+func newTransferHandler(t *testing.T, d types.IDrive) *webdav.Handler {
+	t.Helper()
 	files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
 	if e != nil {
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { _ = files.Dispose() })
-	h := &webdav.Handler{FileSystem: transferTestFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS(), Logger: func(_ *http.Request, e error) { t.Logf("handler error: %v", e) }}
-	return root, d, h
+	return &webdav.Handler{FileSystem: transferTestFS{files.Bind(context.Background(), d)}, LockSystem: webdav.NewMemLS()}
+}
+
+func TestTransferWebDAVReplaceDirectoryWithMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name, mountParent, destination string
+	}{
+		{"mounted source child", "local/src", "local/dest"},
+		{"stale destination mount", "local/dest", "local/dest"},
+		{"through destination mount", "local/src", "local/alias"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, mounts, _, cleanup := newTestDispatcher(t, []string{"local", "extra"})
+			defer cleanup()
+			for _, path := range []string{"local/src/main.txt", "local/dest/old.txt", "extra/data/file.txt"} {
+				if _, e := d.Save(task.DummyContext(), path, 4, false, strings.NewReader("data")); e != nil {
+					t.Fatal(e)
+				}
+			}
+			parent := "local"
+			setupMount(t, d, mounts, []types.PathMount{
+				{Path: &tc.mountParent, Name: "linked", MountAt: "extra/data"},
+				{Path: &parent, Name: "alias", MountAt: "local/dest"},
+			})
+			req := httptest.NewRequest("COPY", "http://example.com/local/src", nil)
+			req.Header.Set("Destination", "http://example.com/"+tc.destination)
+			req.Header.Set("Overwrite", "T")
+			w := httptest.NewRecorder()
+			newTransferHandler(t, d).ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("COPY status=%d body=%q", w.Code, w.Body.String())
+			}
+			ctx := context.Background()
+			for _, path := range []string{"local/dest/main.txt", "local/alias/main.txt", "extra/data/file.txt"} {
+				if _, e := d.Get(ctx, path); e != nil {
+					t.Fatalf("missing %s: %v", path, e)
+				}
+			}
+			if _, e := d.Get(ctx, "local/dest/old.txt"); !err.IsNotFoundError(e) {
+				t.Fatalf("stale destination file: %v", e)
+			}
+			if tc.mountParent == "local/src" {
+				if _, e := d.Get(ctx, "local/dest/linked/file.txt"); e != nil {
+					t.Fatalf("missing copied mount contents: %v", e)
+				}
+			} else if _, e := d.Get(ctx, "local/dest/linked"); !err.IsNotFoundError(e) {
+				t.Fatalf("stale destination mount: %v", e)
+			}
+		})
+	}
+}
+
+func TestTransferReplacePreservesMountedSource(t *testing.T) {
+	d, mounts, _, cleanup := newTestDispatcher(t, []string{"srcDisk", "dstDisk"})
+	defer cleanup()
+	ctx := context.Background()
+	const file = "dstDisk/target/data/file.txt"
+	if _, e := d.Save(task.DummyContext(), file, 4, false, strings.NewReader("keep")); e != nil {
+		t.Fatal(e)
+	}
+	src := "srcDisk/src"
+	setupMount(t, d, mounts, []types.PathMount{{Path: &src, Name: "linked", MountAt: "dstDisk/target/data"}})
+	from, e := d.Get(ctx, src)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := d.Copy(task.DummyContext(), from, "dstDisk/target", true); !err.IsNotAllowedError(e) {
+		t.Fatalf("expected overlapping source to be rejected, got %v", e)
+	}
+	if _, e := d.Get(ctx, file); e != nil {
+		t.Fatalf("mounted source lost: %v", e)
+	}
+}
+
+// Simulate another writer creating the destination during source enumeration.
+type lateDirectoryDrive struct{ types.IDrive }
+
+func (d lateDirectoryDrive) List(ctx context.Context, path string) ([]types.IEntry, error) {
+	if path == "disk/source" {
+		if _, e := d.Save(task.DummyContext(), "disk/late/other.txt", 4, false, strings.NewReader("keep")); e != nil {
+			return nil, e
+		}
+	}
+	return d.IDrive.List(ctx, path)
+}
+
+func TestTransferCopyRejectsDirectoryCreatedDuringListing(t *testing.T) {
+	root, d, _ := newTransferPermissionFixture(t, types.PermissionEmpty)
+	d.drive = lateDirectoryDrive{d.drive}
+	from, e := d.Get(context.Background(), "disk/source")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := d.Copy(task.DummyContext(), from, "disk/late", false); !err.IsNotAllowedError(e) {
+		t.Fatalf("expected late conflict, got %v", e)
+	}
+	entries, e := os.ReadDir(filepath.Join(root, "late"))
+	if e != nil || len(entries) != 1 || entries[0].Name() != "other.txt" {
+		t.Fatalf("late destination changed: %v, %v", entries, e)
+	}
 }
 
 func TestTransferOverwriteCopyPreservesTargetOnSourceListingFailure(t *testing.T) {
@@ -91,7 +194,6 @@ func TestTransferDirectMovePreflightPreservesDestination(t *testing.T) {
 	if body, e := os.ReadFile(filepath.Join(root, "target", "keep.txt")); e != nil || string(body) != "original" {
 		t.Fatalf("destination changed: %q, %v", body, e)
 	}
-	t.Log("direct Move rejects restricted source before deleting destination")
 }
 
 func TestTransferWebDAVMovePreservesDestinationOnPermissionRejection(t *testing.T) {
@@ -101,7 +203,6 @@ func TestTransferWebDAVMovePreservesDestinationOnPermissionRejection(t *testing.
 	req.Header.Set("Overwrite", "T")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	t.Logf("MOVE status=%d body=%q", w.Code, w.Body.String())
 	if w.Code < 400 {
 		t.Fatal("restricted move unexpectedly succeeded")
 	}
@@ -117,9 +218,6 @@ func TestTransferWebDAVCopyRejectsUnreadableSubtreeBeforeWrite(t *testing.T) {
 	req.Header.Set("Depth", "infinity")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	_, publicErr := os.Stat(filepath.Join(root, "new-target", "public", "deeper", "ok.txt"))
-	_, secretErr := os.Stat(filepath.Join(root, "new-target", "locked", "secret.txt"))
-	t.Logf("COPY status=%d copiedPublic=%t copiedSecret=%t", w.Code, publicErr == nil, secretErr == nil)
 	if w.Code < 400 {
 		t.Fatal("COPY reported success instead of rejecting an unreadable subtree")
 	}
@@ -128,25 +226,15 @@ func TestTransferWebDAVCopyRejectsUnreadableSubtreeBeforeWrite(t *testing.T) {
 	}
 }
 
-func TestTransferRenamedMoveChecksActualDestination(t *testing.T) {
-	root, d, _ := newTransferPermissionFixture(t, types.PermissionEmpty)
+func TestPrepareTransferChecksRenamedSubtree(t *testing.T) {
+	_, d, _ := newTransferPermissionFixture(t, types.PermissionEmpty)
 	r, protected := "", "disk/target_1/locked"
 	d.pm = utils.NewPermMap([]types.PathPermission{
 		{Path: &r, Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
 		{Path: &protected, Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject},
 	})
-	from, e := d.Get(context.Background(), "disk/source")
-	if e != nil {
-		t.Fatal(e)
-	}
-	result, e := d.Move(task.DummyContext(), from, "disk/target", false)
-	if result != nil {
-		t.Logf("actual destination=%s", result.Path())
-	}
-	_, statErr := os.Stat(filepath.Join(root, "target_1", "locked", "secret.txt"))
-	t.Logf("Move error=%v protected file created=%t", e, statErr == nil)
-	if e == nil || !os.IsNotExist(statErr) {
-		t.Fatal("Move wrote to a forbidden subtree after automatic collision renaming")
+	if _, e := driveutil.PrepareTransfer(context.Background(), d, "disk/target", false); !err.IsNotAllowedError(e) {
+		t.Fatalf("expected denied subtree at the selected name, got %v", e)
 	}
 }
 

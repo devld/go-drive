@@ -191,9 +191,7 @@ func (w *Drive) copyOrMove(method string, from types.IEntry, to string,
 	if e != nil {
 		return nil, e
 	}
-	if e == nil {
-		_ = resp.Dispose()
-	}
+	_ = resp.Dispose()
 	_ = w.cache.Evict(to, true)
 	_ = w.cache.Evict(utils.PathParent(to), false)
 	if method == "MOVE" {

@@ -38,6 +38,8 @@ func newTestDispatcher(t *testing.T, driveNames []string) (
 ) {
 	t.Helper()
 	config = testutil.DefaultTestConfig()
+	// Each fixture owns its files and mount records, including repeated subtests.
+	config.DataDir = t.TempDir()
 	secrets, e := secretbox.Open(config.DataDir)
 	if e != nil {
 		t.Fatalf("secretbox.Open: %v", e)

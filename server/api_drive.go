@@ -216,61 +216,26 @@ func (dr *driveRoute) makeDir(c *gin.Context) {
 }
 
 func (dr *driveRoute) copyEntry(c *gin.Context) {
-	drive_ := c.MustGet("drive").(types.IDrive)
-
-	from, e := getQueryPath(c, "from")
-	if e != nil {
-		_ = c.Error(e)
-		return
-	}
-	fromEntry, e := drive_.Get(c.Request.Context(), from)
-	if e != nil {
-		_ = c.Error(e)
-		return
-	}
-	to, e := getQueryPath(c, "to")
-	if e != nil {
-		_ = c.Error(e)
-		return
-	}
-	if e := checkCopyOrMove(from, to); e != nil {
-		_ = c.Error(e)
-		return
-	}
-	principal := getPrincipal(c)
-	override := utils.ToBool(c.Query("override"))
-	t, e := dr.runner.ExecuteAndWait(c.Request.Context(), func(ctx types.TaskCtx) (any, error) {
-		mode := types.WriteOverwrite
-		if !override {
-			mode = types.WriteRename
-		}
-		plan, e := driveutil.PrepareWrite(ctx, drive_, to, mode)
-		if e != nil {
-			return nil, e
-		}
-		r, e := drive_.Copy(ctx, fromEntry, plan.Path, plan.Override)
-		if e != nil {
-			return nil, e
-		}
-		return dr.newEntryJSON(r, principal), nil
-	}, 2*time.Second, task.WithNameGroup(from+" -> "+to, "drive/copy"))
-
-	if e != nil {
-		_ = c.Error(e)
-		return
-	}
-	setResult(c, t)
+	dr.transfer(c, false)
 }
 
 func (dr *driveRoute) move(c *gin.Context) {
-	drive_ := c.MustGet("drive").(types.IDrive)
+	dr.transfer(c, true)
+}
+
+func (dr *driveRoute) transfer(c *gin.Context, move bool) {
+	d := c.MustGet("drive").(types.IDrive)
+	run, group := d.Copy, "drive/copy"
+	if move {
+		run, group = d.Move, "drive/move"
+	}
 
 	from, e := getQueryPath(c, "from")
 	if e != nil {
 		_ = c.Error(e)
 		return
 	}
-	fromEntry, e := drive_.Get(c.Request.Context(), from)
+	fromEntry, e := d.Get(c.Request.Context(), from)
 	if e != nil {
 		_ = c.Error(e)
 		return
@@ -287,20 +252,16 @@ func (dr *driveRoute) move(c *gin.Context) {
 	principal := getPrincipal(c)
 	override := utils.ToBool(c.Query("override"))
 	t, e := dr.runner.ExecuteAndWait(c.Request.Context(), func(ctx types.TaskCtx) (any, error) {
-		mode := types.WriteOverwrite
-		if !override {
-			mode = types.WriteRename
-		}
-		plan, e := driveutil.PrepareWrite(ctx, drive_, to, mode)
+		plan, e := driveutil.PrepareTransfer(ctx, d, to, override)
 		if e != nil {
 			return nil, e
 		}
-		r, e := drive_.Move(ctx, fromEntry, plan.Path, plan.Override)
+		r, e := run(ctx, fromEntry, plan.Path, plan.Override)
 		if e != nil {
 			return nil, e
 		}
 		return dr.newEntryJSON(r, principal), nil
-	}, 2*time.Second, task.WithNameGroup(from+" -> "+to, "drive/move"))
+	}, 2*time.Second, task.WithNameGroup(from+" -> "+to, group))
 
 	if e != nil {
 		_ = c.Error(e)
@@ -351,22 +312,22 @@ func (dr *driveRoute) upload(c *gin.Context) {
 		return
 	}
 	d := c.MustGet("drive").(types.IDrive)
-	mode := driveutil.WriteModeForOverride(override)
+	// Callbacks already carry the exact path chosen for the initial request.
 	if !override && request["action"] == "" {
-		mode = types.WriteRename
+		plan, e := driveutil.PrepareWrite(c.Request.Context(), d, path, types.WriteRename)
+		if e != nil {
+			_ = c.Error(e)
+			return
+		}
+		path = plan.Path
 	}
-	plan, e := driveutil.PrepareWrite(c.Request.Context(), d, path, mode)
-	if e != nil {
-		_ = c.Error(e)
-		return
-	}
-	config, e := d.Upload(c.Request.Context(), plan.Path, size, plan.Override, request)
+	config, e := d.Upload(c.Request.Context(), path, size, override, request)
 	if e != nil {
 		_ = c.Error(e)
 		return
 	}
 	if config != nil {
-		setResult(c, uploadConfig{config.Provider, plan.Path, config.Config})
+		setResult(c, uploadConfig{config.Provider, path, config.Config})
 	}
 }
 

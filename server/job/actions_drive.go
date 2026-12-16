@@ -31,6 +31,10 @@ func init() {
 			override := params.GetBool("override")
 
 			root := action.Access.GetRootDrive(nil)
+			run, operation := root.Copy, "copy"
+			if move {
+				run, operation = root.Move, "move"
+			}
 			opCtx := task.NewTaskCtxWrapper(ctx, false, false)
 			matched := make([][]types.IEntry, 0, len(src))
 
@@ -48,33 +52,13 @@ func init() {
 
 			return runEntryOperations(ctx, matched, false, func(fromEntry types.IEntry) error {
 				target := utils.CleanPath(path.Join(dest, utils.PathBase(fromEntry.Path())))
-				mode := types.WriteOverwrite
-				if !override {
-					mode = types.WriteRename
-				}
-				plan, e := driveutil.PrepareWrite(opCtx, root, target, mode)
+				plan, e := driveutil.PrepareTransfer(opCtx, root, target, override)
 				if e != nil {
 					return e
 				}
-				if move {
-					log(fmt.Sprintf("  move '%s'", fromEntry.Path()))
-					_, e = root.Move(
-						opCtx,
-						fromEntry,
-						plan.Path,
-						plan.Override)
-				} else {
-					log(fmt.Sprintf("  copy '%s'", fromEntry.Path()))
-					_, e = root.Copy(
-						opCtx,
-						fromEntry,
-						plan.Path,
-						plan.Override)
-				}
-				if e != nil {
-					return e
-				}
-				return nil
+				log(fmt.Sprintf("  %s '%s'", operation, fromEntry.Path()))
+				_, e = run(opCtx, fromEntry, plan.Path, plan.Override)
+				return e
 			})
 		},
 	})

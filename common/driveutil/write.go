@@ -25,19 +25,25 @@ func InspectWrite(ctx context.Context, drive types.IDrive, path string, mode typ
 	if utils.IsRootPath(path) {
 		return nil, err.NewNotAllowedError()
 	}
-	if mode == types.WriteRename {
-		var e error
-		path, e = FindNonExistsEntryName(ctx, drive, path)
+	switch mode {
+	case types.WriteRename:
+		selected, e := FindNonExistsEntryName(ctx, drive, path)
 		if e != nil {
 			return nil, e
 		}
-	} else if mode != types.WriteReject && mode != types.WriteOverwrite {
-		return nil, err.NewNotAllowedError()
-	}
-	if mode != types.WriteOverwrite {
+		// The original name was checked by Get. A suffix came from a listing.
+		if selected == path {
+			break
+		}
+		path = selected
+		fallthrough
+	case types.WriteReject:
 		if _, e := RequireFileNotExists(ctx, drive, path); e != nil {
 			return nil, e
 		}
+	case types.WriteOverwrite:
+	default:
+		return nil, err.NewNotAllowedError()
 	}
 	plan := &types.WritePlan{Path: path, Override: mode == types.WriteOverwrite}
 	for parent := utils.PathParent(path); !utils.IsRootPath(parent); parent = utils.PathParent(parent) {
@@ -62,4 +68,14 @@ func WriteModeForOverride(override bool) types.WriteMode {
 		return types.WriteOverwrite
 	}
 	return types.WriteReject
+}
+
+// PrepareTransfer selects the file manager and job destination. WebDAV uses
+// WriteReject for non-overwrite transfers instead of allocating a new name.
+func PrepareTransfer(ctx context.Context, drive types.IDrive, path string, override bool) (*types.WritePlan, error) {
+	mode := types.WriteRename
+	if override {
+		mode = types.WriteOverwrite
+	}
+	return PrepareWrite(ctx, drive, path, mode)
 }
