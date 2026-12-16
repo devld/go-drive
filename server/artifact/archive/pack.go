@@ -2,50 +2,46 @@ package archive
 
 import (
 	"archive/zip"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"go-drive/common/driveutil"
+	apierr "go-drive/common/errors"
 	"go-drive/common/task"
 	"go-drive/common/types"
 	"go-drive/server/artifact"
-	"sort"
-	"strings"
+	"go-drive/server/artifact/internal/pack"
+	"path"
 	"time"
 )
 
-// parsePackMembers reads a pack:<json array> args value. The returned key is a
-// hash of the canonical member list, so the cache slot does not store that list.
-func parsePackMembers(args string) (members []string, key string, err error) {
-	if !strings.HasPrefix(args, argsPackPrefix) {
-		return nil, "", notFound("invalid archive artifact args")
+func parsePackMembers(args string) (pack.Selection, error) {
+	var members []string
+	if err := json.Unmarshal([]byte(args), &members); err != nil {
+		return pack.Selection{}, notFound("invalid archive artifact args")
 	}
-	var raw []string
-	if jsonErr := json.Unmarshal([]byte(strings.TrimPrefix(args, argsPackPrefix)), &raw); jsonErr != nil {
-		return nil, "", notFound("invalid archive artifact args")
+	if len(members) == 0 {
+		return pack.Selection{}, apierr.NewBadRequestError("")
 	}
-	selected, err := selectedMemberSet(raw)
-	if err != nil {
-		return nil, "", err
+	// Archive selections can span directories. Only use a shared parent.
+	var dir string
+	for i, member := range members {
+		normalized, err := normalizeMember(member)
+		if err != nil {
+			return pack.Selection{}, err
+		}
+		members[i] = normalized
+		if i == 0 {
+			dir = path.Dir(normalized)
+		} else if path.Dir(normalized) != dir {
+			dir = ""
+		}
 	}
-	members = make([]string, 0, len(selected))
-	for member := range selected {
-		members = append(members, member)
-	}
-	sort.Strings(members)
-	canonical, err := json.Marshal(members)
-	if err != nil {
-		return nil, "", err
-	}
-	sum := sha256.Sum256(canonical)
-	return members, hex.EncodeToString(sum[:]), nil
+	return pack.New(dir, members), nil
 }
 
-func (s *previewer) producePack(ctx types.TaskCtx, entry types.IEntry, members []string, out artifact.Writer) error {
-	selected, err := selectedMemberSet(members)
-	if err != nil {
-		return err
+func (s *previewer) producePack(ctx types.TaskCtx, entry types.IEntry, selection pack.Selection, out artifact.Writer) error {
+	selected := make(map[string]struct{}, len(selection.Paths))
+	for _, member := range selection.Paths {
+		selected[member] = struct{}{}
 	}
 	srcCtx := task.NewTaskCtxWrapper(ctx, false, false)
 	opened, format, err := s.openSourceAndFormat(srcCtx, entry)
@@ -60,7 +56,7 @@ func (s *previewer) producePack(ctx types.TaskCtx, entry types.IEntry, members [
 		return err
 	}
 	if err := out.WriteMeta(artifact.Meta{
-		Name:     fmt.Sprintf("packaged_%d.zip", len(members)),
+		Name:     selection.Name,
 		MimeType: "application/zip",
 		ModTime:  time.UnixMilli(entry.ModTime()),
 	}); err != nil {

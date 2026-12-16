@@ -5,10 +5,7 @@ package zip
 
 import (
 	"archive/zip"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"go-drive/common"
 	"go-drive/common/driveutil"
 	apierr "go-drive/common/errors"
@@ -17,8 +14,8 @@ import (
 	"go-drive/common/types"
 	"go-drive/common/utils"
 	"go-drive/server/artifact"
+	"go-drive/server/artifact/internal/pack"
 	"path"
-	"sort"
 	"strings"
 	"time"
 )
@@ -29,15 +26,25 @@ const handlerName = "zip"
 // maxSizeOption is the operator setting for the largest zip this handler packs.
 const maxSizeOption = "zip.maxSize"
 
-func (h *zipHandler) selectionFrom(request artifact.Request) ([]string, string, error) {
+func selectionFrom(request artifact.Request) (pack.Selection, string, error) {
 	if !request.Source.Type().IsDir() {
-		return nil, "", apierr.NewBadRequestError("")
+		return pack.Selection{}, "", apierr.NewBadRequestError("")
 	}
-	paths, err := parseArgs(request.Args)
-	if err != nil {
-		return nil, "", err
+	var paths []string
+	if err := json.Unmarshal([]byte(request.Args), &paths); err != nil {
+		return pack.Selection{}, "", apierr.NewBadRequestError("")
 	}
-	return paths, utils.CleanPath(request.Source.Path()), nil
+	cleaned := paths[:0]
+	for _, member := range paths {
+		if member := utils.CleanPath(member); member != "" {
+			cleaned = append(cleaned, member)
+		}
+	}
+	if len(cleaned) == 0 {
+		return pack.Selection{}, "", apierr.NewBadRequestError("")
+	}
+	prefix := utils.CleanPath(request.Source.Path())
+	return pack.New(prefix, cleaned), prefix, nil
 }
 
 func (h *zipHandler) sizeLimit() (int64, string) {
@@ -72,19 +79,18 @@ func (h *zipHandler) Spec() artifact.Spec {
 }
 
 func (h *zipHandler) Resolve(request artifact.Request) (artifact.ResolvedRequest, error) {
-	paths, _, err := h.selectionFrom(request)
+	selection, _, err := selectionFrom(request)
 	if err != nil {
 		return artifact.ResolvedRequest{}, err
 	}
-	sum := sha256.Sum256([]byte(strings.Join(paths, "\n")))
 	return artifact.ResolvedRequest{
-		Key:         hex.EncodeToString(sum[:]),
+		Key:         selection.Key(),
 		Fingerprint: "zip-v1",
 	}, nil
 }
 
 func (h *zipHandler) Produce(ctx types.TaskCtx, request artifact.Request, out artifact.Writer) error {
-	paths, prefix, parseErr := h.selectionFrom(request)
+	selection, prefix, parseErr := selectionFrom(request)
 	if parseErr != nil {
 		return parseErr
 	}
@@ -92,9 +98,9 @@ func (h *zipHandler) Produce(ctx types.TaskCtx, request artifact.Request, out ar
 	if drive == nil {
 		return apierr.NewNotFoundMessageError("zip source has no drive")
 	}
-	entries := make([]driveutil.EntryTreeNode, 0, len(paths))
+	entries := make([]driveutil.EntryTreeNode, 0, len(selection.Paths))
 	maxBytes, maxLabel := h.sizeLimit()
-	for _, member := range paths {
+	for _, member := range selection.Paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -112,7 +118,7 @@ func (h *zipHandler) Produce(ctx types.TaskCtx, request artifact.Request, out ar
 		entries = append(entries, node)
 	}
 	if err := out.WriteMeta(artifact.Meta{
-		Name:     fmt.Sprintf("packaged_%d.zip", len(paths)),
+		Name:     selection.Name,
 		MimeType: "application/zip",
 		ModTime:  time.Now(),
 	}); err != nil {
@@ -146,33 +152,4 @@ func (h *zipHandler) Produce(ctx types.TaskCtx, request artifact.Request, out ar
 		}
 	}
 	return zw.Close()
-}
-
-func normalize(paths []string) ([]string, error) {
-	cleaned := make([]string, 0, len(paths))
-	seen := map[string]struct{}{}
-	for _, path := range paths {
-		path = utils.CleanPath(path)
-		if path == "" {
-			continue
-		}
-		if _, ok := seen[path]; ok {
-			continue
-		}
-		seen[path] = struct{}{}
-		cleaned = append(cleaned, path)
-	}
-	if len(cleaned) == 0 {
-		return nil, apierr.NewBadRequestError("")
-	}
-	sort.Strings(cleaned)
-	return cleaned, nil
-}
-
-func parseArgs(args string) ([]string, error) {
-	var paths []string
-	if err := json.Unmarshal([]byte(args), &paths); err != nil {
-		return nil, apierr.NewBadRequestError("")
-	}
-	return normalize(paths)
 }

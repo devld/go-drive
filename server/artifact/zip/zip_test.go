@@ -49,16 +49,44 @@ func TestZipProducePacksDriveFiles(t *testing.T) {
 		t.Fatal(e)
 	}
 	args := `["a.txt"]`
-	var buf bytes.Buffer
-	if e := handler.(*zipHandler).Produce(ctx, artifact.Request{Source: source, Args: args}, bufferWriter{Buffer: &buf}); e != nil {
+	var out bufferWriter
+	if e := handler.Produce(ctx, artifact.Request{Source: source, Args: args}, &out); e != nil {
 		t.Fatal(e)
 	}
-	reader, e := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if out.meta.Name != "docs.zip" {
+		t.Fatalf("pack name = %q, want docs.zip", out.meta.Name)
+	}
+	reader, e := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
 	if e != nil {
 		t.Fatal(e)
 	}
 	if len(reader.File) != 1 || reader.File[0].Name != "a.txt" {
 		t.Fatalf("entries = %#v", reader.File)
+	}
+}
+
+func TestZipRootDownloadName(t *testing.T) {
+	drive := newZipDrive()
+	drive.dirs["Video"] = struct{}{}
+	drive.dirs["Images"] = struct{}{}
+	drive.files["xxx.exe"] = []byte("X")
+	source, e := drive.Get(t.Context(), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	handler := &zipHandler{}
+	for _, tc := range []struct{ args, want string }{
+		{`["Video","Images","xxx.exe"]`, "Video_Images.zip"},
+		{`["Video","./Video","Images"]`, "Video_Images.zip"},
+		{`["xxx.exe"]`, "xxx.exe.zip"},
+	} {
+		var out bufferWriter
+		if e := handler.Produce(task.DummyContext(), artifact.Request{Source: source, Args: tc.args}, &out); e != nil {
+			t.Fatal(e)
+		}
+		if out.meta.Name != tc.want {
+			t.Errorf("pack name for %s = %q, want %q", tc.args, out.meta.Name, tc.want)
+		}
 	}
 }
 
@@ -76,7 +104,7 @@ func TestZipProduceReportsTotalWhileWalking(t *testing.T) {
 		t.Fatal(e)
 	}
 	ctx := task.NewTaskContext(context.Background())
-	if e := handler.(*zipHandler).Produce(ctx, artifact.Request{Source: source, Args: `["a.txt"]`}, bufferWriter{Buffer: &bytes.Buffer{}}); e != nil {
+	if e := handler.(*zipHandler).Produce(ctx, artifact.Request{Source: source, Args: `["a.txt"]`}, &bufferWriter{}); e != nil {
 		t.Fatal(e)
 	}
 	if ctx.GetTotal() != 1 {
@@ -99,15 +127,21 @@ func TestZipKeepsMemberPathRelative(t *testing.T) {
 		t.Fatal(e)
 	}
 	args := `["docs/a.txt"]`
-	errProduce := handler.(*zipHandler).Produce(task.DummyContext(), artifact.Request{Source: source, Args: args}, bufferWriter{Buffer: &bytes.Buffer{}})
+	errProduce := handler.(*zipHandler).Produce(task.DummyContext(), artifact.Request{Source: source, Args: args}, &bufferWriter{})
 	if !err.IsNotFoundError(errProduce) {
 		t.Fatalf("err = %v, want the prefixed path joined under the directory", errProduce)
 	}
 }
 
-type bufferWriter struct{ *bytes.Buffer }
+type bufferWriter struct {
+	bytes.Buffer
+	meta artifact.Meta
+}
 
-func (bufferWriter) WriteMeta(artifact.Meta) error { return nil }
+func (w *bufferWriter) WriteMeta(meta artifact.Meta) error {
+	w.meta = meta
+	return nil
+}
 
 type zipDrive struct {
 	files map[string][]byte
@@ -249,7 +283,7 @@ func TestZipOptionLimitsSelection(t *testing.T) {
 	errProduce := handler.(*zipHandler).Produce(task.NewTaskContext(context.Background()), artifact.Request{
 		Source: source,
 		Args:   `["a.txt"]`,
-	}, bufferWriter{Buffer: &bytes.Buffer{}})
+	}, &bufferWriter{})
 	if errProduce == nil || i18n.T("api.zip.size_exceed", "1") != errProduce.Error() && !err.IsNotAllowedError(errProduce) {
 		t.Fatalf("err = %v", errProduce)
 	}
