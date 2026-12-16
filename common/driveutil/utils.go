@@ -590,10 +590,16 @@ func CopyAll(ctx types.TaskCtx, entry types.IEntry, driveTo types.IDrive, to str
 	if e != nil {
 		return e
 	}
+	return CopyTree(ctx, tree, driveTo, to, doCopy, after)
+}
+
+// CopyTree copies a previously enumerated tree without listing the source again.
+func CopyTree(ctx types.TaskCtx, tree EntryTreeNode, driveTo types.IDrive, to string,
+	doCopy DoCopy, after CopyCallback) error {
 	if after == nil {
 		after = func(entry types.IEntry, fullProcessed bool, ctx types.TaskCtx) error { return nil }
 	}
-	_, e = copyAll(ctx, tree, driveTo, to, false, doCopy, after)
+	_, e := copyAll(ctx, tree, driveTo, to, false, doCopy, after)
 	return e
 }
 

@@ -194,7 +194,7 @@ func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
 	}
 	// Paths can be aliases through mounts; compare the underlying namespace too.
 	if source := driveutil.GetSelfEntry(driveTo, from); source != nil {
-		if source.Path() == pathTo || utils.IsPathParent(pathTo, source.Path()) || utils.IsPathParent(source.Path(), pathTo) {
+		if utils.PathsOverlap(source.Path(), pathTo) {
 			return nil, err.NewNotAllowedError()
 		}
 	}
@@ -210,10 +210,16 @@ func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
 	if !err.IsUnsupportedError(e) {
 		return nil, e
 	}
-	// Native directory copies replace the destination. Keep the fallback's
-	// overwrite behavior consistent instead of merging stale destination entries.
+	// Finish listing the source before replacing anything at the destination.
+	tree, e := driveutil.BuildEntriesTree(ctx, from, true)
+	if e != nil {
+		return nil, e
+	}
 	if override && from.Type().IsDir() {
 		if _, getErr := driveTo.Get(ctx, pathTo); getErr == nil {
+			if e := ctx.Err(); e != nil {
+				return nil, e
+			}
 			if e := driveTo.Delete(ctx, pathTo); e != nil {
 				return nil, e
 			}
@@ -222,7 +228,7 @@ func (d *DispatcherDrive) Copy(ctx types.TaskCtx, from types.IEntry, to string,
 		}
 	}
 	dispatcherLog.Debugf("copy fallback drive=%s target=%s", logging.Sanitize(driveName), logging.Sanitize(to))
-	e = driveutil.CopyAll(ctx, from, d, to,
+	e = driveutil.CopyTree(ctx, tree, d, to,
 		func(from types.IEntry, _ types.IDrive, to string, ctx types.TaskCtx) error {
 			_, driveTo, pathTo, e := d.resolve(to)
 			ctxWrapper := task.NewTaskCtxWrapper(ctx, true, false)
@@ -258,7 +264,7 @@ func (d *DispatcherDrive) Move(ctx types.TaskCtx, from types.IEntry, to string, 
 	}
 	// Paths can be aliases through mounts; compare the underlying namespace too.
 	if source := driveutil.GetSelfEntry(driveTo, from); source != nil {
-		if source.Path() == pathTo || utils.IsPathParent(pathTo, source.Path()) || utils.IsPathParent(source.Path(), pathTo) {
+		if utils.PathsOverlap(source.Path(), pathTo) {
 			return nil, err.NewNotAllowedError()
 		}
 	}

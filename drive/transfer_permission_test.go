@@ -60,6 +60,24 @@ func newTransferPermissionFixture(t *testing.T, deny types.Permission) (string, 
 	return root, d, h
 }
 
+func TestTransferOverwriteCopyPreservesTargetOnSourceListingFailure(t *testing.T) {
+	root, d, _ := newTransferPermissionFixture(t, types.PermissionEmpty)
+	from, e := d.Get(context.Background(), "disk/source")
+	if e != nil {
+		t.Fatal(e)
+	}
+	// The source can move between lookup and execution of the copy task.
+	if e := os.Rename(filepath.Join(root, "source"), filepath.Join(root, "moved")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := d.Copy(task.DummyContext(), from, "disk/target", true); !err.IsNotFoundError(e) {
+		t.Fatalf("expected missing source, got %v", e)
+	}
+	if body, e := os.ReadFile(filepath.Join(root, "target", "keep.txt")); e != nil || string(body) != "original" {
+		t.Fatalf("failed copy changed destination: %q, %v", body, e)
+	}
+}
+
 func TestTransferDirectMovePreflightPreservesDestination(t *testing.T) {
 	root, d, _ := newTransferPermissionFixture(t, types.PermissionWrite)
 	from, e := d.Get(context.Background(), "disk/source")
@@ -266,6 +284,7 @@ func TestTransferWebDAVDepthAndOverwrite(t *testing.T) {
 		status                                 int
 	}{
 		{"shallow directory", "COPY", "0", "T", "disk/shallow", types.PermissionRead, http.StatusCreated},
+		{"replace shallow directory", "COPY", "0", "T", "disk/target", types.PermissionRead, http.StatusNoContent},
 		{"full readable copy", "COPY", "infinity", "T", "disk/copied", types.PermissionEmpty, http.StatusCreated},
 		{"replace directory copy", "COPY", "infinity", "T", "disk/target", types.PermissionEmpty, http.StatusNoContent},
 		{"replace directory move", "MOVE", "", "T", "disk/target", types.PermissionEmpty, http.StatusNoContent},
@@ -307,6 +326,47 @@ func TestTransferWebDAVDepthAndOverwrite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTransferWebDAVShallowCopyRejectsAncestor(t *testing.T) {
+	root, _, h := newTransferPermissionFixture(t, types.PermissionEmpty)
+	req := httptest.NewRequest("COPY", "http://example.com/disk/source/public", nil)
+	req.Header.Set("Destination", "http://example.com/disk/source")
+	req.Header.Set("Depth", "0")
+	req.Header.Set("Overwrite", "T")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected forbidden, got %d", w.Code)
+	}
+	for _, name := range []string{"public/deeper/ok.txt", "locked/secret.txt"} {
+		if body, e := os.ReadFile(filepath.Join(root, "source", name)); e != nil || string(body) != "original" {
+			t.Errorf("shallow copy changed %s: %q, %v", name, body, e)
+		}
+	}
+}
+
+func TestTransferWebDAVShallowCopyRejectsMountedAncestor(t *testing.T) {
+	d, mounts, _, cleanup := newTestDispatcher(t, []string{"copyA", "copyB"})
+	defer cleanup()
+	ctx := context.Background()
+	const file = "copyB/parent/child/file.txt"
+	if _, e := d.Save(task.DummyContext(), file, 4, false, strings.NewReader("keep")); e != nil {
+		t.Fatal(e)
+	}
+	parent := "copyA"
+	setupMount(t, d, mounts, []types.PathMount{{Path: &parent, Name: "alias", MountAt: "copyB/parent"}})
+	files, e := driveutil.NewDriveFS(common.Config{TempDir: t.TempDir()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = files.Dispose() })
+	if e := files.Bind(ctx, d).Copy(ctx, "copyA/alias/child", "copyB/parent", true, false); !os.IsPermission(e) {
+		t.Errorf("expected overlapping paths to be rejected, got %v", e)
+	}
+	if _, e := d.Get(ctx, file); e != nil {
+		t.Fatalf("mounted source lost: %v", e)
 	}
 }
 
