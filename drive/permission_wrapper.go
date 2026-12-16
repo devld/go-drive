@@ -8,6 +8,7 @@ import (
 	"go-drive/common/types"
 	"go-drive/common/utils"
 	"io"
+	"path"
 )
 
 var _ types.IDrive = (*PermissionWrapperDrive)(nil)
@@ -69,7 +70,10 @@ func (p *PermissionWrapperDrive) Copy(ctx types.TaskCtx, from types.IEntry, to s
 	if e := p.requireTransferTarget(ctx, to, override); e != nil {
 		return nil, e
 	}
-	if e := p.requireSubtreePermission(from.Path(), types.PermissionRead); e != nil {
+	if e := p.requireSubtreePermission(ctx, from.Path(), types.PermissionRead); e != nil {
+		return nil, e
+	}
+	if e := p.checkIncomingNames(ctx, from, to); e != nil {
 		return nil, e
 	}
 	return p.wrapWritable(p.drive.Copy(ctx, from, to, override))
@@ -79,7 +83,10 @@ func (p *PermissionWrapperDrive) Move(ctx types.TaskCtx, from types.IEntry, to s
 	if e := p.requireTransferTarget(ctx, to, override); e != nil {
 		return nil, e
 	}
-	if e := p.requireRemoval(from.Path()); e != nil {
+	if e := p.requireRemoval(ctx, from.Path()); e != nil {
+		return nil, e
+	}
+	if e := p.checkIncomingNames(ctx, from, to); e != nil {
 		return nil, e
 	}
 	return p.wrapWritable(p.drive.Move(ctx, from, to, override))
@@ -121,7 +128,7 @@ func (p *PermissionWrapperDrive) List(ctx context.Context, path string) ([]types
 }
 
 func (p *PermissionWrapperDrive) Delete(ctx types.TaskCtx, path string) error {
-	if e := p.requireRemoval(path); e != nil {
+	if e := p.requireRemoval(ctx, path); e != nil {
 		return e
 	}
 	return p.drive.Delete(ctx, path)
@@ -152,7 +159,7 @@ func (p *PermissionWrapperDrive) PrepareWrite(ctx context.Context, path string, 
 			return nil, e
 		}
 	}
-	if e := p.requireDescendants(plan.Path, types.PermissionReadWrite); e != nil {
+	if e := p.requireDescendants(ctx, plan.Path, types.PermissionReadWrite, true); e != nil {
 		return nil, e
 	}
 	for _, parent := range plan.Parents {
@@ -170,11 +177,11 @@ func (p *PermissionWrapperDrive) requireTransferTarget(ctx context.Context, path
 	return p.requireWritableParent(path)
 }
 
-func (p *PermissionWrapperDrive) requireRemoval(path string) error {
+func (p *PermissionWrapperDrive) requireRemoval(ctx context.Context, path string) error {
 	if e := p.requireWritableParent(path); e != nil {
 		return e
 	}
-	return p.requireSubtreePermission(path, types.PermissionReadWrite)
+	return p.requireSubtreePermission(ctx, path, types.PermissionReadWrite)
 }
 
 func (p *PermissionWrapperDrive) requireWritableParent(path string) error {
@@ -193,16 +200,63 @@ func (p *PermissionWrapperDrive) requirePermission(path string, require types.Pe
 	return resolved, nil
 }
 
-func (p *PermissionWrapperDrive) requireSubtreePermission(path string, require types.Permission) error {
+func (p *PermissionWrapperDrive) requireSubtreePermission(ctx context.Context, path string, require types.Permission) error {
 	if _, e := p.requirePermission(path, require); e != nil {
 		return e
 	}
-	return p.requireDescendants(path, require)
+	return p.requireDescendants(ctx, path, require, false)
 }
 
-func (p *PermissionWrapperDrive) requireDescendants(path string, require types.Permission) error {
-	if dp, defined := p.pm.ResolveDescendant(path); defined && dp&require != require {
+func (p *PermissionWrapperDrive) requireDescendants(ctx context.Context, path string, require types.Permission, allowMissing bool) error {
+	// The root passed. Only a denial below it can remove a required bit.
+	if !p.pm.HasDescendantDenial(path, require) {
+		return nil
+	}
+	if dp, _ := p.pm.ResolveDescendant(path); dp&require != require {
 		return err.NewNotAllowedMessageError(i18n.T("api.permission_wrapper.no_subfolder_permission"))
+	}
+	entry, e := p.drive.Get(ctx, path)
+	if e != nil {
+		if allowMissing && err.IsNotFoundError(e) && !err.IsPermissionDeniedNotFoundError(e) {
+			return nil
+		}
+		return e
+	}
+	if !entry.Type().IsDir() {
+		return nil
+	}
+	return p.checkChildNames(ctx, path, path, require)
+}
+
+// A transfer can introduce spellings absent from the old destination.
+func (p *PermissionWrapperDrive) checkIncomingNames(ctx context.Context, from types.IEntry, to string) error {
+	if !p.pm.HasDescendantDenial(to, types.PermissionReadWrite) || !from.Type().IsDir() {
+		return nil
+	}
+	return p.checkChildNames(ctx, from.Path(), to, types.PermissionReadWrite)
+}
+
+// An exact grant only covers one spelling. Inspect unfiltered names along
+// branches where the configured permission passed despite a folded denial.
+func (p *PermissionWrapperDrive) checkChildNames(ctx context.Context, source, target string, require types.Permission) error {
+	entries, e := p.drive.List(ctx, source)
+	if e != nil {
+		return e
+	}
+	for _, entry := range entries {
+		name := utils.PathBase(entry.Path())
+		if name == "" || name == ".." {
+			return err.NewNotAllowedError()
+		}
+		child := path.Join(target, name)
+		if p.pm.ResolvePath(child)&require != require {
+			return err.NewNotAllowedMessageError(i18n.T("api.permission_wrapper.no_subfolder_permission"))
+		}
+		if entry.Type().IsDir() && p.pm.HasDescendantDenial(child, require) {
+			if e := p.checkChildNames(ctx, path.Join(source, name), child, require); e != nil {
+				return e
+			}
+		}
 	}
 	return nil
 }

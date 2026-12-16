@@ -3,7 +3,11 @@ package utils
 import (
 	"fmt"
 	"go-drive/common/types"
+	"slices"
 	"sort"
+	"strings"
+
+	"golang.org/x/text/cases"
 )
 
 var rootPath = ""
@@ -20,21 +24,43 @@ func init() {
 	}})
 }
 
-// PermMap is map of [subject][path]
-type PermMap map[string]*PathTreeNode[*pathPermItem]
+// PermMap keeps one folded index per subject. Each node retains the original
+// spellings so only denials apply to all case variants.
+type PermMap map[string]*permissionTree
+type permissionTree = PathTreeNode[permissionNode]
+type permissionNode struct {
+	rules       map[string]*pathPermItem
+	deniedBelow types.Permission
+}
+
+var foldPermissionPath = cases.Fold()
 
 func NewPermMap(permissions []types.PathPermission) PermMap {
 	result := make(PermMap)
-	for _, p := range permissions {
-		sp, ok := result[p.Subject]
-		if !ok {
-			sp = NewPathTreeNodeNonLock[*pathPermItem]("")
-			result[p.Subject] = sp
+	// As before, the last rule for the same subject and exact path wins.
+	for _, p := range slices.Backward(permissions) {
+		tree := result[p.Subject]
+		if tree == nil {
+			tree = NewPathTreeNodeNonLock[permissionNode]("")
+			result[p.Subject] = tree
 		}
-		sp.Add(*p.Path, &pathPermItem{
-			PathPermission: p,
-			depth:          int8(PathDepth(*p.Path)),
-		})
+		path := CleanPath(*p.Path)
+		key := foldPermissionPath.String(path)
+		node := tree.Create(key)
+		if node.Data.rules[path] != nil {
+			continue
+		}
+		if node.Data.rules == nil {
+			node.Data.rules = make(map[string]*pathPermItem)
+		}
+		node.Data.rules[path] = &pathPermItem{PathPermission: p, depth: PathDepth(path)}
+		if p.IsReject() {
+			tree.GetCb(key, func(parent *permissionTree) {
+				if parent != node {
+					parent.Data.deniedBelow |= p.Permission
+				}
+			})
+		}
 	}
 	return result
 }
@@ -56,55 +82,86 @@ func (pm PermMap) Filter(session types.Principal) PermMap {
 	return pm.filter(makeSubjects(session))
 }
 
-// ResolvePath resolves permission of the path
+// ResolvePath applies exact grants and case-insensitive denials.
 func (pm PermMap) ResolvePath(path string) types.Permission {
-	items := make([]*pathPermItem, 0)
-	for _, p := range pm {
-		p.GetCb(path, func(n *PathTreeNode[*pathPermItem]) {
-			if n.Data != nil {
-				items = append(items, n.Data)
+	path = CleanPath(path)
+	key := foldPermissionPath.String(path)
+	var items []*pathPermItem
+	for _, tree := range pm {
+		tree.GetCb(key, func(n *permissionTree) {
+			for rule, item := range n.Data.rules {
+				if item.IsReject() || path == rule || isCleanPathParent(path, rule) {
+					items = append(items, item)
+				}
 			}
 		})
 	}
 	return resolveAcceptedPermissions(items)
 }
 
-// ResolveDescendant returns permissions shared by all configured paths in the subtree,
-// after resolving inheritance and subject precedence independently for each path.
+// ResolveDescendant returns permissions shared by the configured paths. When
+// a grant overrides a denial, unconfigured case variants still need checking.
 func (pm PermMap) ResolveDescendant(path string) (types.Permission, bool) {
-	var result types.Permission
-	defined := false
-	seen := make(map[string]struct{})
+	paths := make(map[string]struct{})
+	path = CleanPath(path)
+	key := foldPermissionPath.String(path)
 	for _, tree := range pm {
-		node, _ := tree.Get(path)
+		node, _ := tree.Get(key)
 		if node == nil {
 			continue
 		}
-		node.Visit(func(n *PathTreeNode[*pathPermItem]) {
-			if n.Data == nil {
-				return
-			}
-			rulePath := *n.Data.Path
-			if _, ok := seen[rulePath]; ok {
-				return
-			}
-			seen[rulePath] = struct{}{}
-			resolved := pm.ResolvePath(rulePath)
-			if !defined {
-				result = resolved
-				defined = true
-			} else {
-				result &= resolved
+		node.Visit(func(n *permissionTree) {
+			for rule, item := range n.Data.rules {
+				if rule == path || isCleanPathParent(rule, path) {
+					paths[rule] = struct{}{}
+				} else if item.IsReject() {
+					paths[descendantPermissionPath(path, rule)] = struct{}{}
+				}
 			}
 		})
 	}
-	return result, defined
+	if len(paths) == 0 {
+		return types.PermissionEmpty, false
+	}
+	result := types.PermissionReadWrite
+	for rulePath := range paths {
+		result &= pm.ResolvePath(rulePath)
+		if result == types.PermissionEmpty {
+			break
+		}
+	}
+	return result, true
+}
+
+// HasDescendantDenial checks strict descendants, including denials overridden
+// by an exact grant. The caller already checked the directory itself.
+func (pm PermMap) HasDescendantDenial(path string, require types.Permission) bool {
+	key := foldPermissionPath.String(CleanPath(path))
+	for _, tree := range pm {
+		node, _ := tree.Get(key)
+		if node != nil && node.Data.deniedBelow&require != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep the requested prefix so a folded denial cannot pick up an exact grant
+// from a different spelling. Case folding can change the byte length of a name.
+func descendantPermissionPath(prefix, rule string) string {
+	suffix := rule
+	for range strings.SplitSeq(prefix, "/") {
+		_, suffix, _ = strings.Cut(suffix, "/")
+	}
+	if suffix == "" {
+		return prefix
+	}
+	return prefix + "/" + suffix
 }
 
 type pathPermItem struct {
 	types.PathPermission
-	// if depth == -1, this node is a virtual node that holds descendant
-	depth int8
+	depth int
 }
 
 func (p pathPermItem) String() string {
@@ -148,29 +205,11 @@ func pathPermissionLess(a, b *pathPermItem) bool {
 	if a.depth != b.depth {
 		return a.depth > b.depth
 	}
-	if a.IsForAnonymous() {
-		if b.IsForAnonymous() {
-			return a.Policy < b.Policy
-		} else {
-			return false
-		}
-	} else {
-		if b.IsForAnonymous() {
-			return true
-		} else {
-			if a.IsForUser() {
-				if b.IsForUser() {
-					return a.Policy < b.Policy
-				} else {
-					return true
-				}
-			} else {
-				if b.IsForUser() {
-					return false
-				} else {
-					return a.Policy < b.Policy
-				}
-			}
-		}
+	if a.IsForAnonymous() != b.IsForAnonymous() {
+		return b.IsForAnonymous()
 	}
+	if a.IsForUser() != b.IsForUser() {
+		return a.IsForUser()
+	}
+	return a.Policy < b.Policy
 }

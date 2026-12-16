@@ -39,9 +39,13 @@ Set permissions for a path from **Permissions** in the file context menu (long-p
 
 Each rule contains read and write permissions and an allow or deny policy. Resolution follows these principles:
 
-- More specific paths take precedence; when no rule exists, resolution walks up to the parent directory.
-- At the same matching level, deny takes precedence over allow.
-- User rules are more specific than group rules, and group rules are more specific than `ANY`.
+- More specific paths take precedence. Permissions without a matching rule are inherited from the parent directory.
+- At the same path depth, user rules take precedence over group rules, followed by `ANY`.
+- At equal priority, deny takes precedence over allow.
+
+Allow rules match the exact capitalization of the virtual path. Deny rules ignore case on all drives, including during recursive operations. For example, a deny rule for `files/Private` also matches `files/private` even if the storage backend treats them as separate directories. Use names that differ by more than capitalization when directories need separate permissions.
+
+When an exact allow rule overrides a deny rule, go-drive may need to list the affected directories before a recursive operation. It checks existing names and the names a copy or move would create. If a required listing fails, the operation stops.
 
 Recursive operations check each configured path in the affected subtree using its effective permissions, including inherited rules and subject precedence. Deleting or moving a directory requires read and write access throughout the subtree. Recursive copying requires read access throughout the source subtree and read and write access throughout the destination subtree. WebDAV `COPY` with `Depth: 0` copies only the directory itself, so it checks source-directory access rather than source descendants; replacing an existing destination still checks its entire subtree. If any path fails the permission check, the operation is rejected before storage changes begin; an allow rule on another branch cannot override that restriction. WebDAV replacement moves also check the source before removing an existing destination.
 

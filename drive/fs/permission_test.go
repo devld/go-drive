@@ -70,6 +70,49 @@ func TestLocalFsPermissionAliases(t *testing.T) {
 	}
 }
 
+func TestRecursiveDeleteChecksExactGrantSiblings(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "docs")
+	if e := os.Mkdir(dir, 0755); e != nil {
+		t.Fatal(e)
+	}
+	for _, name := range []string{"Item", "item"} {
+		f, e := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL, 0600)
+		if os.IsExist(e) {
+			t.Skip("filesystem does not support case-distinct siblings")
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e := f.Close(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	local, e := fs.NewDrive(t.Context(), types.SM{"path": root}, driveutil.DriveEnv{Config: common.Config{FreeFs: true}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	base, item := "", "docs/Item"
+	pm := utils.NewPermMap([]types.PathPermission{
+		{Path: &base, Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
+		{Path: &item, Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject},
+		{Path: &item, Subject: types.UserSubject("alice"), Permission: types.PermissionWrite, Policy: types.PolicyAccept},
+	}).Filter(types.Principal{User: types.User{Username: "alice"}})
+	d := drive.NewPermissionWrapperDrive(local, pm)
+	if e := d.Delete(task.DummyContext(), "docs"); !err.IsNotAllowedError(e) {
+		t.Fatalf("recursive delete with restricted sibling: %v", e)
+	}
+	if entries, e := os.ReadDir(dir); e != nil || len(entries) != 2 {
+		t.Fatalf("denied delete changed directory: %v, %v", entries, e)
+	}
+	if e := os.Remove(filepath.Join(dir, "item")); e != nil {
+		t.Fatal(e)
+	}
+	if e := d.Delete(task.DummyContext(), "docs"); e != nil {
+		t.Fatalf("exact override should permit deletion: %v", e)
+	}
+}
+
 func TestLocalFsRecursiveDeletePermissions(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
