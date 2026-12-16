@@ -2,7 +2,6 @@ package archive
 
 import (
 	"fmt"
-	apierr "go-drive/common/errors"
 	"io/fs"
 	pathpkg "path"
 	"strings"
@@ -12,21 +11,6 @@ type extractItem struct {
 	path  string
 	isDir bool
 	size  int64
-}
-
-func selectedMemberSet(members []string) (map[string]struct{}, error) {
-	if len(members) == 0 {
-		return nil, apiBadRequest("")
-	}
-	selected := make(map[string]struct{}, len(members))
-	for _, member := range members {
-		normalized, err := normalizeMember(member)
-		if err != nil {
-			return nil, err
-		}
-		selected[normalized] = struct{}{}
-	}
-	return selected, nil
 }
 
 func (s *previewer) collectExtractItems(archiveFS fs.FS, selected map[string]struct{}) ([]extractItem, error) {
@@ -108,8 +92,4 @@ func validArchivePath(name string) bool {
 		!strings.HasPrefix(name, "../") &&
 		!strings.ContainsRune(name, '\x00') &&
 		!strings.ContainsRune(name, '\\')
-}
-
-func apiBadRequest(msg string) error {
-	return apierr.NewBadRequestError(msg)
 }

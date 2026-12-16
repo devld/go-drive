@@ -174,14 +174,7 @@ func parseArchiveArgs(args string) (kind archiveArgsKind, value string, err erro
 		}
 		return archiveArgsContent, value, nil
 	case strings.HasPrefix(args, argsPackPrefix):
-		members, key, err := parsePackMembers(args)
-		if err != nil {
-			return 0, "", err
-		}
-		if len(members) == 0 {
-			return 0, "", notFound("invalid archive artifact args")
-		}
-		return archiveArgsPack, key, nil
+		return archiveArgsPack, strings.TrimPrefix(args, argsPackPrefix), nil
 	default:
 		return 0, "", notFound("invalid archive artifact args")
 	}
@@ -201,8 +194,12 @@ func (s *previewer) Resolve(request artifact.Request) (artifact.ResolvedRequest,
 			Cache: cacheContent,
 		}, nil
 	case archiveArgsPack:
+		selection, err := parsePackMembers(value)
+		if err != nil {
+			return artifact.ResolvedRequest{}, err
+		}
 		return artifact.ResolvedRequest{
-			Key: value,
+			Key: selection.Key(),
 			Fingerprint: fmt.Sprintf("archive-pack-v%d|max-size=%d|max-entries=%d",
 				archiveArtifactVersion, s.maxSize, s.maxEntries),
 			Cache: cachePack,
@@ -226,11 +223,11 @@ func (s *previewer) Produce(ctx types.TaskCtx, request artifact.Request, out art
 		setArchiveProgressTotal(ctx, request.Source.Size())
 		return archiveProduceError(s.produceContent(ctx, request.Source, value, out))
 	case archiveArgsPack:
-		members, _, packErr := parsePackMembers(request.Args)
+		selection, packErr := parsePackMembers(value)
 		if packErr != nil {
 			return packErr
 		}
-		return archiveProduceError(s.producePack(ctx, request.Source, members, out))
+		return archiveProduceError(s.producePack(ctx, request.Source, selection, out))
 	default:
 		setArchiveProgressTotal(ctx, request.Source.Size())
 		return archiveProduceError(s.produceIndex(ctx, request.Source, out))

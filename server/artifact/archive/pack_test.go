@@ -53,18 +53,21 @@ func (w *capturingWriter) WriteMeta(meta artifact.Meta) error {
 	return nil
 }
 
-func TestProducePackUsesPackagedFilename(t *testing.T) {
+func TestProducePackDownloadName(t *testing.T) {
 	filename, size := makeZip(t)
 	previewer := newTestPreviewer(t, archiveTestConfig(), t.TempDir())
-	var out capturingWriter
-	err := previewer.Produce(task.DummyContext(), artifact.Request{
-		Source: &testEntry{path: "demo.zip", filename: filename, seekable: true, size: size},
-		Args:   `pack:["docs","README.txt"]`,
-	}, &out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.meta.Name != "packaged_2.zip" {
-		t.Fatalf("pack name = %q, want packaged_2.zip", out.meta.Name)
+	source := &testEntry{path: "demo.zip", filename: filename, seekable: true, size: size}
+	for _, tc := range []struct{ args, want string }{
+		{`pack:["docs","README.txt"]`, "docs_README.txt.zip"},
+		{`pack:["docs/info.md"]`, "docs.zip"},
+		{`pack:["docs/info.md","README.txt"]`, "info.md_README.txt.zip"},
+	} {
+		var out capturingWriter
+		if err := previewer.Produce(task.DummyContext(), artifact.Request{Source: source, Args: tc.args}, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.meta.Name != tc.want {
+			t.Errorf("pack name for %s = %q, want %q", tc.args, out.meta.Name, tc.want)
+		}
 	}
 }
