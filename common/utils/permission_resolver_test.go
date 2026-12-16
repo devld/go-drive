@@ -2,6 +2,7 @@ package utils
 
 import (
 	"go-drive/common/types"
+	"strings"
 	"testing"
 )
 
@@ -193,6 +194,85 @@ func TestPermMap_ResolvePath(t *testing.T) {
 	}
 }
 
+func TestPermMap_LastRuleWinsForSameSubjectAndExactPath(t *testing.T) {
+	allow := types.PathPermission{Path: ptr("Data"), Subject: types.AnySubject, Permission: types.PermissionRead, Policy: types.PolicyAccept}
+	deny := types.PathPermission{Path: ptr("Data"), Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject}
+	pm := NewPermMap([]types.PathPermission{allow, deny})
+	if got := pm.ResolvePath("Data"); got != types.PermissionEmpty {
+		t.Errorf("superseded grant still applies: %v", got)
+	}
+	root := types.PathPermission{Path: ptr(""), Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept}
+	pm = NewPermMap([]types.PathPermission{root, deny, allow})
+	if got := pm.ResolvePath("DATA"); got != types.PermissionReadWrite {
+		t.Errorf("superseded denial still applies: %v", got)
+	}
+}
+
+func TestPermMap_DeepRulePriority(t *testing.T) {
+	path := strings.Repeat("a/", 127) + "child"
+	pm := NewPermMap([]types.PathPermission{
+		{Path: ptr(""), Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
+		{Path: &path, Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject},
+	})
+	if got := pm.ResolvePath(path); got != types.PermissionRead {
+		t.Errorf("deep rule lost priority: %v", got)
+	}
+}
+
+func TestPermMap_RejectIgnoresCase(t *testing.T) {
+	pm := NewPermMap([]types.PathPermission{
+		{Path: ptr(""), Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
+		{Path: ptr("disk/Private"), Subject: types.AnySubject, Permission: types.PermissionRead, Policy: types.PolicyReject},
+		{Path: ptr("disk/PRIVATE"), Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject},
+		{Path: ptr("disk/Private/Public"), Subject: types.AnySubject, Permission: types.PermissionRead, Policy: types.PolicyAccept},
+		{Path: ptr("disk/Σ"), Subject: types.AnySubject, Permission: types.PermissionWrite, Policy: types.PolicyReject},
+	}).Filter(types.Principal{})
+	for path, want := range map[string]types.Permission{
+		"disk/Private":             types.PermissionEmpty,
+		"disk/PRIVATE":             types.PermissionEmpty,
+		"DISK/private/file":        types.PermissionEmpty,
+		"disk/Private/Public/file": types.PermissionRead,
+		"disk/private/Public/file": types.PermissionEmpty,
+		"disk/Private/PUBLIC/file": types.PermissionEmpty,
+		"disk/Private2":            types.PermissionReadWrite,
+		"disk/ς/file":              types.PermissionRead,
+	} {
+		if got := pm.ResolvePath(path); got != want {
+			t.Errorf("ResolvePath(%q) = %v, want %v", path, got, want)
+		}
+	}
+	if got, ok := pm.ResolveDescendant("DISK"); !ok || got != types.PermissionEmpty {
+		t.Errorf("ResolveDescendant(DISK) = %v, %v", got, ok)
+	}
+	for _, root := range []string{"", "/", "disk/.."} {
+		if !pm.HasDescendantDenial(root, types.PermissionRead) {
+			t.Errorf("missing descendant denial under root %q", root)
+		}
+	}
+}
+
+func TestPermMap_DescendantGrantsRequireExactPrefix(t *testing.T) {
+	locked := "disk/Straße/locked"
+	pm := NewPermMap([]types.PathPermission{
+		{Path: ptr(""), Subject: types.AnySubject, Permission: types.PermissionReadWrite, Policy: types.PolicyAccept},
+		{Path: &locked, Subject: types.GroupSubject("users"), Permission: types.PermissionWrite, Policy: types.PolicyReject},
+		{Path: &locked, Subject: types.UserSubject("alice"), Permission: types.PermissionWrite, Policy: types.PolicyAccept},
+		{Path: ptr("disk/Open/file"), Subject: types.AnySubject, Permission: types.PermissionRead, Policy: types.PolicyAccept},
+	}).Filter(types.Principal{User: types.User{Username: "alice", Groups: []types.Group{{Name: "users"}}}})
+	for path, want := range map[string]types.Permission{
+		"disk/Straße":  types.PermissionReadWrite,
+		"disk/STRASSE": types.PermissionRead,
+		"disk/STRAẞE":  types.PermissionRead,
+	} {
+		if got, ok := pm.ResolveDescendant(path); !ok || got != want {
+			t.Errorf("ResolveDescendant(%q) = %v, %v, want %v, true", path, got, ok, want)
+		}
+	}
+	if _, ok := pm.ResolveDescendant("disk/open"); ok {
+		t.Error("exact grant leaked into a differently spelled subtree")
+	}
+}
+
 func TestPermMap_ResolveDescendant(t *testing.T) {
 	root := ""
 	t.Run("no descendants", func(t *testing.T) {
@@ -342,7 +422,7 @@ func newPermItem(path, subject string, perm types.Permission, policy uint8) *pat
 			Permission: perm,
 			Policy:     policy,
 		},
-		depth: int8(PathDepth(path)),
+		depth: PathDepth(path),
 	}
 }
 
