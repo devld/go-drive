@@ -22,6 +22,7 @@ import (
 	"os"
 	pathpkg "path"
 	"strconv"
+	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -280,7 +281,8 @@ func SetContentDisposition(respHeader http.Header, filename string) {
 	if filename == "" {
 		return
 	}
-	encoded := url2.QueryEscape(filename)
+	// In filename*, a plus is literal and a space must be percent-encoded.
+	encoded := strings.ReplaceAll(url2.QueryEscape(filename), "+", "%20")
 	disposition := "attachment"
 	if _, inline := inlineContentDispositionExtMimeTypesMap[utils.PathExt(filename)]; inline {
 		disposition = "inline"
